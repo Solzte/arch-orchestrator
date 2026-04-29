@@ -1,0 +1,260 @@
+# =============================================================================
+#  Arch-Orchestrator :: Container Orchestration Manifest
+# -----------------------------------------------------------------------------
+#  Topology       : 3-tier (data | cache | application)
+#  Spec           : Compose Spec (Docker Compose v2.20+)
+#  Isolation      : dual-bridge — public ingress + internal-only data plane
+#  Reliability    : healthchecks, ordered start-up, restart policies, log rotation
+#  Capacity       : strict CPU/RAM ceilings & reservations per service
+# =============================================================================
+
+name: arch-orchestrator
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "5"
+    compress: "true"
+
+x-restart: &default-restart
+  restart: unless-stopped
+
+networks:
+  # Public-facing edge — only the application core attaches to it.
+  edge:
+    name: archo_edge
+    driver: bridge
+    driver_opts:
+      com.docker.network.bridge.name: archo-edge
+    ipam:
+      driver: default
+      config:
+        - subnet: 172.28.10.0/24
+
+  # Strictly internal data plane (no external egress, no inbound publishing).
+  dataplane:
+    name: archo_dataplane
+    driver: bridge
+    internal: true
+    driver_opts:
+      com.docker.network.bridge.name: archo-data
+    ipam:
+      driver: default
+      config:
+        - subnet: 172.28.20.0/24
+
+volumes:
+  mariadb_data:
+    name: archo_mariadb_data
+  redis_data:
+    name: archo_redis_data
+  core_logs:
+    name: archo_core_logs
+  backups:
+    name: archo_backups
+
+services:
+  # ---------------------------------------------------------------------------
+  # Persistence layer — MariaDB 11 LTS
+  # ---------------------------------------------------------------------------
+  mariadb:
+    image: mariadb:11.4
+    container_name: archo-mariadb
+    hostname: mariadb
+    <<: *default-restart
+    logging: *default-logging
+    command:
+      - "--defaults-file=/etc/mysql/conf.d/server.cnf"
+      - "--character-set-server=utf8mb4"
+      - "--collation-server=utf8mb4_unicode_ci"
+    environment:
+      MARIADB_ROOT_PASSWORD: ${MARIADB_ROOT_PASSWORD:?MARIADB_ROOT_PASSWORD is required}
+      MARIADB_DATABASE: ${MARIADB_DATABASE:-archo}
+      MARIADB_USER: ${MARIADB_USER:-archo}
+      MARIADB_PASSWORD: ${MARIADB_PASSWORD:?MARIADB_PASSWORD is required}
+      MARIADB_AUTO_UPGRADE: "1"
+      MARIADB_INITDB_SKIP_TZINFO: "0"
+      TZ: ${TZ:-UTC}
+    volumes:
+      - mariadb_data:/var/lib/mysql
+      - ../configs/mariadb/server.cnf:/etc/mysql/conf.d/server.cnf:ro
+      - backups:/backups
+    networks:
+      dataplane:
+        aliases:
+          - db
+          - mariadb.archo.internal
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "healthcheck.sh",
+          "--connect",
+          "--mariadbupgrade",
+          "--innodb_initialized",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 60s
+    deploy:
+      resources:
+        limits:
+          cpus: "${MARIADB_CPU_LIMIT:-2.0}"
+          memory: ${MARIADB_MEM_LIMIT:-2g}
+        reservations:
+          cpus: "${MARIADB_CPU_RESERVATION:-0.5}"
+          memory: ${MARIADB_MEM_RESERVATION:-512m}
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+      memlock:
+        soft: -1
+        hard: -1
+    cap_add:
+      - SYS_NICE
+    security_opt:
+      - no-new-privileges:true
+
+  # ---------------------------------------------------------------------------
+  # Cache & messaging — Redis 7 (Pub/Sub + session store)
+  # ---------------------------------------------------------------------------
+  redis:
+    image: redis:7.4-alpine
+    container_name: archo-redis
+    hostname: redis
+    <<: *default-restart
+    logging: *default-logging
+    command:
+      - "redis-server"
+      - "/usr/local/etc/redis/redis.conf"
+      - "--requirepass"
+      - "${REDIS_PASSWORD:?REDIS_PASSWORD is required}"
+      - "--maxmemory"
+      - "${REDIS_MAXMEMORY:-768mb}"
+      - "--maxmemory-policy"
+      - "${REDIS_EVICTION_POLICY:-allkeys-lru}"
+    environment:
+      TZ: ${TZ:-UTC}
+      # Exposed to the container so the healthcheck and `redis-cli` shells
+      # can authenticate without re-reading .env from inside the container.
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
+    volumes:
+      - redis_data:/data
+      - ../configs/redis/redis.conf:/usr/local/etc/redis/redis.conf:ro
+    networks:
+      dataplane:
+        aliases:
+          - cache
+          - redis.archo.internal
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "redis-cli -a \"$$REDIS_PASSWORD\" --no-auth-warning ping | grep -q PONG",
+        ]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+      start_period: 15s
+    deploy:
+      resources:
+        limits:
+          cpus: "${REDIS_CPU_LIMIT:-1.0}"
+          memory: ${REDIS_MEM_LIMIT:-1g}
+        reservations:
+          cpus: "${REDIS_CPU_RESERVATION:-0.25}"
+          memory: ${REDIS_MEM_RESERVATION:-256m}
+    sysctls:
+      net.core.somaxconn: "1024"
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+    security_opt:
+      - no-new-privileges:true
+
+  # ---------------------------------------------------------------------------
+  # Application layer — JVM core (high-concurrency virtual-thread runtime)
+  # ---------------------------------------------------------------------------
+  core:
+    build:
+      context: ../core
+      dockerfile: Dockerfile
+      args:
+        JDK_VERSION: ${JDK_VERSION:-21}
+        APP_VERSION: ${APP_VERSION:-1.0.0}
+    image: archo/core:${APP_VERSION:-1.0.0}
+    container_name: archo-core
+    hostname: core
+    <<: *default-restart
+    logging: *default-logging
+    environment:
+      TZ: ${TZ:-UTC}
+      APP_ENV: ${APP_ENV:-production}
+      APP_HTTP_PORT: ${APP_HTTP_PORT:-8080}
+      APP_GAME_PORT: ${APP_GAME_PORT:-7777}
+      DB_HOST: mariadb
+      DB_PORT: "3306"
+      DB_NAME: ${MARIADB_DATABASE:-archo}
+      DB_USER: ${MARIADB_USER:-archo}
+      DB_PASSWORD: ${MARIADB_PASSWORD}
+      DB_POOL_MAX: ${DB_POOL_MAX:-50}
+      DB_POOL_MIN: ${DB_POOL_MIN:-10}
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
+      JAVA_OPTS: >-
+        -XX:+UseContainerSupport
+        -XX:MaxRAMPercentage=${JVM_MAX_RAM_PCT:-75.0}
+        -XX:InitialRAMPercentage=${JVM_INIT_RAM_PCT:-50.0}
+        -XX:+UseZGC
+        -XX:+ZGenerational
+        -XX:+AlwaysActAsServerClassMachine
+        -XX:+ExitOnOutOfMemoryError
+        -XX:+HeapDumpOnOutOfMemoryError
+        -XX:HeapDumpPath=/var/log/archo/heapdump.hprof
+        -Djava.net.preferIPv4Stack=true
+        -Dfile.encoding=UTF-8
+        -Duser.timezone=${TZ:-UTC}
+    ports:
+      - "${APP_HTTP_PORT:-8080}:8080"
+      - "${APP_GAME_PORT:-7777}:7777/tcp"
+      - "${APP_GAME_PORT:-7777}:7777/udp"
+    volumes:
+      - core_logs:/var/log/archo
+    networks:
+      - edge
+      - dataplane
+    depends_on:
+      mariadb:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "wget -qO- --tries=1 --timeout=2 http://127.0.0.1:8080/health || exit 1",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 6
+      start_period: 45s
+    deploy:
+      resources:
+        limits:
+          cpus: "${CORE_CPU_LIMIT:-4.0}"
+          memory: ${CORE_MEM_LIMIT:-4g}
+        reservations:
+          cpus: "${CORE_CPU_RESERVATION:-1.0}"
+          memory: ${CORE_MEM_RESERVATION:-1g}
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+    stop_grace_period: 30s
+    security_opt:
+      - no-new-privileges:true

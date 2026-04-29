@@ -1,0 +1,47 @@
+# =============================================================================
+#  Arch-Orchestrator :: VCS exclusions
+# =============================================================================
+
+# --- Secrets & local environment ---------------------------------------------
+deploy/.env
+deploy/.env.*
+!deploy/.env.example
+*.pem
+*.key
+
+# --- Runtime / generated artefacts -------------------------------------------
+backups/
+logs/
+data/
+*.log
+*.log.gz
+
+# --- Build artefacts (Gradle / Java) -----------------------------------------
+core/.gradle/
+core/build/
+core/out/
+**/*.class
+**/*.jar
+!**/wrapper/gradle-wrapper.jar
+
+# --- IDEs --------------------------------------------------------------------
+.idea/
+*.iml
+*.ipr
+*.iws
+.vscode/
+.classpath
+.project
+.settings/
+
+# --- OS metadata -------------------------------------------------------------
+.DS_Store
+Thumbs.db
+Desktop.ini
+ehthumbs.db
+$RECYCLE.BIN/
+
+# --- Docker artefacts --------------------------------------------------------
+*.swp
+*.swo
+docker-compose.override.yml

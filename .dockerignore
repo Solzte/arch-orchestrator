@@ -1,0 +1,16 @@
+**/.git
+**/.gitignore
+**/.gradle
+**/build
+**/out
+**/.idea
+**/.vscode
+**/*.iml
+**/node_modules
+backups/
+logs/
+deploy/.env
+deploy/.env.*
+!deploy/.env.example
+*.md
+docs/
